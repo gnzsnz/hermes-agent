@@ -284,6 +284,11 @@ _SYNC_FALLBACK_NOTES = {
         "SYNCHRONOUSLY and the result is included above. Raise "
         "delegation.max_concurrent_children in config.yaml to allow more concurrent background delegations."
     ),
+    "reports_full": (
+        "This profile has reached its limit for outstanding background reports, including work still running "
+        "in other chats. The subagent(s) ran SYNCHRONOUSLY and the result is included above. Delivering those "
+        "reports frees slots; delegation.max_concurrent_children does not change this limit."
+    ),
 }
 
 def _run_sync_with_note(batch: _Batch, reason: str) -> str:
@@ -405,18 +410,21 @@ _BACKGROUND_NOTES = {
 def _dispatched_payload(batch: _Batch, units: list[tuple[_Batch, str]]) -> dict:
     """Model-facing handle for an accepted background call: one entry per async unit."""
     goals = [t["goal"] for t in batch.task_list]
-    n = len(batch.children)  # running children; refused tasks are listed under "refused"
+    # Running children are the admitted units' own: a unit refused mid-call ran inline (``inline_results``),
+    # and refused tasks are listed under "refused".
+    running = {i for unit, _ in units for (i, _, _) in unit.children}
+    n = len(running)
     payload = {
         "status": "dispatched", "mode": "background", "count": n,
         "delegation_id": batch.live_deleg_id or units[0][1], "goals": goals,
         "note": _BACKGROUND_NOTES["one"] if n == 1 else _BACKGROUND_NOTES["many"].format(n=n, k=len(units)),
     }
-    if len(units) > 1:
+    if len(units) > 1 or n != len(batch.children):  # a lone survivor's id is not the call's
         payload["units"] = [
             {"delegation_id": uid, "group": unit.group, "task_indexes": [i for (i, _, _) in unit.children]}
             for unit, uid in units
         ]
-    sids = [getattr(c, "_subagent_id", None) for (_, _, c) in batch.children]
+    sids = [getattr(c, "_subagent_id", None) for (i, _, c) in batch.children if i in running]
     if any(isinstance(s, str) and s for s in sids):
         payload["subagent_ids"] = sids
         payload["control_hint"] = _BACKGROUND_NOTES["control_hint"]
@@ -472,8 +480,10 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
 
 def _restore_parent_cancellation(unit: _Batch) -> None:
     """Rejected children stay owned by the parent: re-attach them (``_attach_child`` replays a stop that
-    arrived while async admission had them detached)."""
+    arrived while async admission had them detached). Each drops its unit id: no ledger row has it, so an
+    inline run must not promise the automatic retry only a ledger row can schedule."""
     for _, _, child in unit.children:
+        child._delegation_unit_id = None
         _attach_child(unit.parent_agent, child)
 
 def _dispatch_background(batch: _Batch) -> str:
@@ -520,11 +530,13 @@ def _dispatch_background(batch: _Batch) -> str:
         if not dispatched and batch.detached_only:
             return _refuse_detached_only(batch, f"the background pool is at capacity ({dispatch.get('error', 'rejected')})")
         if not dispatched:
+            # A full report ledger (``reports_full``) is not the pool: its note must not advise a bigger pool.
+            reason = "reports_full" if dispatch.get("reason") == "reports_full" else "at_capacity"
             logger.info(
-                "delegate_task: async pool at capacity (%s); running the whole batch synchronously instead.",
-                dispatch.get("error", "rejected"),
+                "delegate_task: async dispatch refused (%s: %s); running the whole batch synchronously instead.",
+                reason, dispatch.get("error", "rejected"),
             )
-            return _run_sync_with_note(batch, "at_capacity")
+            return _run_sync_with_note(batch, reason)
         # Later units of an admitted call share its slot and cannot be capacity-rejected; a scheduler failure runs
         # the unit inline so no task is silently dropped.
         logger.warning("delegate_task: unit %d/%d not accepted (%s); running it inline.", k + 1, len(units), dispatch.get("error"))
