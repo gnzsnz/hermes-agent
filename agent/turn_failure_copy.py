@@ -13,6 +13,9 @@ import re
 import time
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
+from session_rules.turns import (
+    FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES as _OPEN_TURN_TAIL_ROLES, PARTIAL_FAILED_TURN_NOTICE,
+)
 from agent.error_classifier import FailoverReason
 from agent.stream_max_lifetime import StreamLifetimeExceeded
 from hermes_constants import display_hermes_home
@@ -57,12 +60,9 @@ def stamp_failure(result: dict[str, Any], reason: str, retryable: bool) -> dict[
 # (``agent/conversation_loop.py::run_conversation``) and the gateway's own writer
 # (``gateway/run_turn.py::_hmwa_close_failed_turn``) say the same thing.
 
+OPEN_TURN_TAIL_ROLES = _OPEN_TURN_TAIL_ROLES
 FAILED_TURN_NOTICE = (
     "Your request was not processed. Send it again if you still want me to carry it out."
-)
-PARTIAL_FAILED_TURN_NOTICE = (
-    "This turn did not complete. Some actions may already have run; verify their effects "
-    "before resending."
 )
 # A turn no person sent (a cron run, a process completion, a webhook delivery) lost across a gateway
 # restart, or fenced inside the running owner (a lost managed worker): it settles interrupted and is
@@ -71,12 +71,6 @@ AUTOMATION_INTERRUPTED_NOTICE = (
     "An automated delivery was interrupted and was not run again. Some "
     "actions may already have run; verify their effects."
 )
-# Durable tail roles a failed turn leaves open: its accepted ``user`` row, or the ``tool`` row of a
-# call that ran before the failure. An ``assistant`` tail is already closed (a reply or a boundary).
-OPEN_TURN_TAIL_ROLES = frozenset({"user", "tool"})
-# ``messages.display_kind`` of that row: display-only (stripped before every provider request),
-# so renderers show a Hermes notice and room pollers never read it as the model's reply.
-FAILED_TURN_DISPLAY_KIND = "failed_turn"
 
 
 # ---- safety-refused turn, retained for display only -------------------------------------------
